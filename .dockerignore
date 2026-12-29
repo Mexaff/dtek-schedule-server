@@ -1,0 +1,9 @@
+.venv
+browser
+tests
+__pycache__
+**/__pycache__
+*.db
+api_key.txt
+*.json
+apk

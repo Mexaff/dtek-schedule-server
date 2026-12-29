@@ -1,0 +1,20 @@
+# HTTPS for dtek_server: /etc/caddy/Caddyfile on the VM.
+# Only port 443 has to be open: Let's Encrypt checks the name through
+# TLS-ALPN on 443, so port 80 and its HTTP→HTTPS redirect are not needed.
+{
+	auto_https disable_redirects
+}
+
+dtek.example.com {
+	# only the API reaches Python on 127.0.0.1:8080
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080 {
+			# the real client IP for the rate limit; a value sent by the client itself is replaced
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+	# everything else (scanners: /, /.env, /login, …) is answered here and never reaches Python
+	handle {
+		respond 404
+	}
+}

@@ -1,0 +1,14 @@
+# секрети й особисті дані
+api_key.txt
+firebase/
+secrets/
+*adminsdk*.json
+*.key
+*.env
+*.db
+*.db-*
+# релізи застосунку
+apk/
+browser/
+__pycache__/
+.venv/
