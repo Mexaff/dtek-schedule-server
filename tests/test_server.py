@@ -1,7 +1,9 @@
 import contextlib
 import io
 import json
+import re
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -172,6 +174,8 @@ class StuckBrowserTest(unittest.TestCase):  # review 22.12: a hung page must not
         s = Site.__new__(Site)  # no worker thread, no browser
         s._jobs, s._busy_since = queue.Queue(), None
         s._worker, s._launch_failures = threading.current_thread(), 0
+        s._refusals, s._pause_until, s._gate = 0, 0.0, threading.Lock()
+        s.proxy_file = s._proxy = None
         return s
 
     def test_job_nobody_waits_for_is_cancelled(self):
@@ -255,6 +259,7 @@ class DtekBudgetTest(unittest.TestCase):  # second review 22.12: cached answers 
         s = self.site = Site.__new__(Site)
         s._site = {**SITE, "streets": {"м. Дніпро": ["вул. Калинова", "вул. Інша"]}}
         s.loaded_at, s.page_ttl, s.answer_ttl, s._answers = time.time(), 300, 60, {}
+        s._refusals, s._pause_until = 0, 0.0
         s.call = lambda fn, *args, timeout=180: fn(*args)  # no worker thread
         s._reset = lambda: self.fail("the page must be kept")
         self.asked = []
@@ -305,9 +310,217 @@ class DtekBudgetTest(unittest.TestCase):  # second review 22.12: cached answers 
         for text, down in (("getHomeNum: HTTP 403", True), ("getHomeNum: timeout", True), ("getHomeNum: HTTP 500", False)):
             self.site._answers.clear()
             self.site._page = mock.Mock(evaluate=mock.Mock(side_effect=RuntimeError(text)))
-            with self.assertRaises(SiteError) as e:
+            with self.assertRaises(SiteError) as e, contextlib.redirect_stdout(io.StringIO()):
                 self.site.lookup_exact("м. Дніпро", "вул. Калинова", "116")
             self.assertEqual(isinstance(e.exception, SiteDown), down, text)
+
+
+class RefusalPauseTest(unittest.TestCase):
+    ADDRESS = "Дніпро, Калинова, 116"
+
+    def setUp(self):
+        self.now = 1000.0
+        clock = mock.Mock(time=lambda: self.now, monotonic=lambda: self.now)
+        playwright = mock.MagicMock()
+        playwright.sync_playwright.return_value.__enter__.return_value.chromium.launch.side_effect = self.launch
+        for patch in (mock.patch.object(site_module, "time", clock),
+                      mock.patch.dict(sys.modules, {"playwright": playwright, "playwright.sync_api": playwright})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        log = contextlib.redirect_stdout(io.StringIO())
+        self.log = log.__enter__()
+        self.addCleanup(log.__exit__, None, None, None)
+
+        self.stub, self.home_error, self.goto_errors, self.launch_error = False, None, [], None  # how the site behaves
+        self.launches = self.loads = self.asked = self.spent = 0
+        self.loading, self.go_on = threading.Event(), threading.Event()
+        self.go_on.set()
+        with mock.patch.object(site_module.threading, "Thread"):  # the watchdog would see the fake clock jump
+            self.site = Site("http://x", "chromium")
+        threading.Thread(target=self.site._run, daemon=True).start()
+
+    def launch(self, **kw):
+        self.launches += 1
+        self.launch_kwargs = kw
+        if self.launch_error:
+            raise self.launch_error
+        browser = mock.Mock()
+        browser.new_context.return_value.new_page.return_value = mock.Mock(
+            goto=self.goto, evaluate=self.evaluate, is_closed=lambda: False)
+        return browser
+
+    def goto(self, *_, **__):
+        self.loads += 1
+        self.loading.set()
+        self.go_on.wait(5)
+        if self.goto_errors:
+            raise self.goto_errors.pop(0)
+
+    def evaluate(self, js, arg=None):
+        if js == site_module._READ_SITE_JS:
+            return None if self.stub else {**SITE, "streets": {"м. Дніпро": ["вул. Калинова"]}}
+        if arg is None:
+            return "2026-11-27"
+        self.asked += 1
+        if self.home_error:
+            raise RuntimeError(f"Page.evaluate: Error: {self.home_error}\n    at x")
+        return {"data": {"116": HOUSE} if arg["street"] else {"-": {}}}
+
+    def spend(self):
+        self.spent += 1
+        return 0
+
+    def lookup(self):
+        """None — answered; otherwise the error."""
+        try:
+            self.site.lookup(self.ADDRESS, self.spend)
+        except Exception as e:
+            return e
+
+    def pauses(self):
+        return [int(m) for m in re.findall(r"пауза (\d+) хв", self.log.getvalue())]
+
+    def test_every_refusal_starts_a_pause(self):
+        for stub, home_error in ((True, None), (False, "getHomeNum: HTTP 403"), (False, "getHomeNum: HTTP 429"),
+                                 (False, "getHomeNum: HTTP 200")):  # 200: not JSON, an anti-bot page
+            with self.subTest(home_error or "stub"):
+                self.setUp()
+                self.stub, self.home_error = stub, home_error
+                errors = [self.lookup()]
+                self.assertEqual(self.loads, 1)  # no retry with a new browser
+                before = self.launches, self.loads, self.asked, self.spent
+                self.now += 61
+                errors.append(self.lookup())
+                with self.assertRaises(SiteDown):  # the poll
+                    self.site.lookup_exact("м. Дніпро", "вул. Калинова", "116")
+                self.assertEqual((self.launches, self.loads, self.asked, self.spent), before)
+                self.assertEqual([type(e) for e in errors], [SiteDown] * 2)
+                self.assertEqual([str(e) for e in errors], [
+                    f"Сайт ДТЕК тимчасово не відповідає нашому серверу. Спробуйте через {m} хв." for m in (5, 4)])
+                lines = self.log.getvalue().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn(home_error or "DisconSchedule", lines[0])
+                self.assertNotIn("Калинова", lines[0])
+
+    def test_queue_is_closed_at_once(self):
+        self.stub = True
+        self.go_on.clear()
+        errors, ran = [], []
+        threads = [threading.Thread(target=lambda: errors.append(self.lookup())) for _ in range(4)]
+        for t in threads:
+            t.start()
+        self.assertTrue(self.loading.wait(5))
+        with self.assertRaises(TimeoutError):
+            self.site.call(lambda: ran.append(1), timeout=0.05)  # nobody waits for it any more
+        while self.site._jobs.qsize() < 4:
+            time.sleep(0.01)
+        self.go_on.set()
+        for t in threads:
+            t.join(5)
+        self.assertEqual([type(e) for e in errors], [SiteDown] * 4)
+        self.assertEqual((self.loads, self.spent, self.pauses(), ran), (1, 1, [5], []))
+
+    def test_pause_grows_and_ends_with_an_answer(self):
+        self.stub = True
+        for i, minutes in enumerate((5, 10, 20, 30, 30), 1):
+            self.assertIsInstance(self.lookup(), SiteDown)
+            self.assertEqual((self.loads, self.pauses()[-1]), (i, minutes))  # one load per probe
+            self.now += minutes * 60 - 1
+            self.assertIsInstance(self.lookup(), SiteDown)
+            self.assertEqual(self.loads, i)
+            self.now += 1
+        self.stub, self.home_error = False, "getHomeNum: HTTP 403"  # the page opens, but the answers are refused
+        self.lookup()
+        self.assertEqual(self.pauses(), [5, 10, 20, 30, 30, 30])
+        self.assertNotIn("знову відповідає", self.log.getvalue())
+        self.now += 30 * 60
+        self.home_error = None
+        self.assertEqual([self.lookup(), self.lookup()], [None, None])
+        self.assertEqual(self.log.getvalue().count("знову відповідає"), 1)
+        self.now += 301
+        self.stub = True
+        self.lookup()
+        self.assertEqual(self.pauses()[-1], 5)
+
+    def test_nobody_waits_for_the_probe(self):
+        self.stub = True
+        self.lookup()
+        self.now += 5 * 60
+        self.stub = False
+        self.loading.clear()
+        self.go_on.clear()
+        answers = []
+        probe = threading.Thread(target=lambda: answers.append(self.lookup()))
+        probe.start()
+        self.assertTrue(self.loading.wait(5))
+        self.assertEqual(str(self.lookup()),
+                         "Сайт ДТЕК тимчасово не відповідає нашому серверу. Спробуйте через кілька хвилин.")
+        self.assertEqual(answers, [])  # the probe is still going
+        self.go_on.set()
+        probe.join(5)
+        self.assertEqual((answers, self.lookup(), self.loads), ([None], None, 2))
+
+    def test_other_failures_do_not_start_a_pause(self):
+        self.goto_errors = [RuntimeError("Target crashed")]
+        self.assertIsNone(self.lookup())
+        self.assertEqual((self.launches, self.loads), (2, 2))  # retried with a new browser
+        self.site._answers.clear()
+        self.home_error = "getHomeNum: timeout"
+        self.assertIsInstance(self.lookup(), SiteDown)
+        self.launch_error = RuntimeError("driver is gone")
+        self.assertIsInstance(self.lookup(), SiteDown)
+        self.assertEqual(self.site._launch_failures, 2)  # the watchdog still counts them
+        self.goto_errors, self.launch_error = [RuntimeError("net::ERR_TIMED_OUT")] * 2, None
+        self.assertIsInstance(self.lookup(), SiteDown)
+        self.home_error = None
+        self.assertIsNone(self.lookup())
+        self.assertEqual(self.log.getvalue(), "")
+        self.assertIsNone(self.launch_kwargs["proxy"])  # no DTEK_PROXY_FILE: direct, as before
+
+    def proxy_file(self, text):
+        path = Path(tempfile.mkdtemp()) / "proxy"
+        path.write_text(text, encoding="utf-8")
+        self.site.proxy_file = str(path)
+
+    def test_proxy_from_file(self):
+        self.proxy_file("\ufeffp.example:3128:someuser:secretpw\r\n")  # saved on Windows: BOM, CRLF
+        self.assertIsNone(self.lookup())
+        self.assertEqual(self.launch_kwargs["proxy"],
+                         {"server": "http://p.example:3128", "username": "someuser", "password": "secretpw"})
+        self.assertEqual(self.log.getvalue(), "dtek-server: браузер ДТЕК іде на сайт через проксі\n")
+        for bad in ("p.example:3128:someuser", "p.example:port:someuser:secretpw", ""):
+            with self.subTest(bad):
+                self.proxy_file(bad)
+                self.site._reset()  # the next request launches a new browser and re-reads the file
+                self.assertIsNone(self.lookup())
+                self.assertIsNone(self.launch_kwargs["proxy"])
+        self.site.proxy_file += ".missing"
+        self.site._reset()
+        self.assertIsNone(self.lookup())
+        self.assertIsNone(self.launch_kwargs["proxy"])
+        log = self.log.getvalue()
+        self.assertEqual(log.count("файл проксі не розібрано — браузер ДТЕК іде на сайт напряму"), 4)
+        for secret in ("p.example", "3128", "someuser", "secretpw"):
+            self.assertNotIn(secret, log)
+
+    def test_dead_proxy_starts_a_pause(self):
+        error = "Page.goto: net::ERR_TUNNEL_CONNECTION_FAILED at http://x"
+        self.goto_errors = [RuntimeError(error)] * 2
+        self.assertIsInstance(self.lookup(), SiteDown)  # no proxy: an ordinary failure, retried
+        self.assertEqual((self.loads, self.pauses()), (2, []))
+        self.proxy_file("p.example:3128:someuser:secretpw")
+        for message in (error, "Page.goto: net::ERR_PROXY_CONNECTION_FAILED at http://x",
+                        "Page.goto: net::ERR_HTTP_RESPONSE_CODE_FAILURE at http://x"):  # 407: wrong password
+            with self.subTest(message):
+                loads = self.loads
+                self.goto_errors = [RuntimeError(message)] * 2
+                self.assertEqual(str(self.lookup()), "Сайт ДТЕК тимчасово не відповідає нашому серверу. "
+                                 f"Спробуйте через {self.pauses()[-1] if self.pauses() else 5} хв.")
+                self.assertEqual(self.loads, loads + 1)  # no retry: a new browser would use the same proxy
+                self.now += self.pauses()[-1] * 60
+        self.assertEqual(self.pauses(), [5, 10, 20])
+        self.assertIn("проксі не відповідає або не пускає", self.log.getvalue())
+        self.assertNotIn("secretpw", self.log.getvalue())
 
 
 class IdleConnectionTest(unittest.TestCase):

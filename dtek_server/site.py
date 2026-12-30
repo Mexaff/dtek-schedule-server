@@ -9,6 +9,7 @@ Playwright's sync API is bound to the thread that started it, so every browser c
 worker thread; HTTP handler threads hand it jobs through a queue and wait on a Future."""
 
 import datetime
+import math
 import os
 import queue
 import re
@@ -27,6 +28,9 @@ STUCK_JOB_S = 600
 # The browser fails to start this many times in a row (e.g. Playwright's driver died) → the same way out. Launching
 # does not touch the network, so an unreachable site never counts.
 MAX_LAUNCH_FAILURES = 3
+# The site refused us (an anti-bot page, HTTP 403 or 429) → don't touch it for this many minutes; each refusal in a row
+# takes the next value, the last one repeats.
+PAUSES_MIN = (5, 10, 20, 30)
 BUNDLED_BROWSERS = Path(__file__).resolve().parent.parent / "browser"  # optional local Chromium
 USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
@@ -152,8 +156,10 @@ def build_result(site, today, city, street, answer, city_answer, house_query):
 class Site:
     """One browser + one open page, driven from a single worker thread."""
 
-    def __init__(self, url=DEFAULT_URL, browser="auto", page_ttl=300, answer_ttl=60):
+    def __init__(self, url=DEFAULT_URL, browser="auto", page_ttl=300, answer_ttl=60, proxy_file=None):
         self.url, self.browser_choice = url, browser
+        self.proxy_file = proxy_file  # host:port:user:pass for the DTEK browser only; re-read at every launch
+        self._proxy = None  # what the current browser was launched with
         self.page_ttl = page_ttl  # how often the page (and its embedded schedule) is reloaded
         self.answer_ttl = answer_ttl  # getHomeNum answers are shared by everyone asking about the same street
         self.browser_name = None
@@ -162,6 +168,10 @@ class Site:
         self._answers = {}  # (city, street) → (time, answer)
         self._busy_since = None  # time.monotonic() when the current job started
         self._launch_failures = 0  # in a row
+        self._refusals = 0  # in a row, until the site answers a getHomeNum again
+        self._pause_until = 0.0  # time.monotonic()
+        self._probe = None  # Future of the job let through after a pause
+        self._gate = threading.Lock()
         self._worker = threading.Thread(target=self._run, name="dtek-browser", daemon=True)
         self._worker.start()
         threading.Thread(target=self._watchdog, name="dtek-watchdog", daemon=True).start()
@@ -169,7 +179,12 @@ class Site:
     # --- called from any thread ---
     def call(self, fn, *args, timeout=180):
         fut = Future()
-        self._jobs.put((fn, args, fut))
+        with self._gate:
+            if self._refusals:  # one job at a time tries the site after a pause; the others don't wait for it
+                if self._paused() or (self._probe and not self._probe.done()):
+                    raise self._pause_error()
+                self._probe = fut
+            self._jobs.put((fn, args, fut))
         try:
             return fut.result(timeout=timeout)
         except TimeoutError:
@@ -185,6 +200,14 @@ class Site:
     def lookup_exact(self, city, street, house):
         """Same as lookup, for names already matched against the site (stored subscriptions)."""
         return self.call(self._lookup_exact, city, street, house)
+
+    def _paused(self):
+        return time.monotonic() < self._pause_until
+
+    def _pause_error(self):
+        minutes = math.ceil((self._pause_until - time.monotonic()) / 60)
+        return SiteDown("Сайт ДТЕК тимчасово не відповідає нашому серверу. Спробуйте через "
+                        + (f"{minutes} хв." if minutes > 0 else "кілька хвилин."))
 
     def status(self):
         return {"browser": self.browser_name, "page_loaded_at": self.loaded_at, "url": self.url}
@@ -226,16 +249,33 @@ class Site:
                 print(f"dtek-server: {reason} — процес завершується, systemd перезапустить службу", flush=True)
                 exit(1)
 
+    def _read_proxy(self):
+        """The proxy for Playwright, or None (direct). Logs which one, never the proxy itself."""
+        self._proxy = None
+        if not self.proxy_file:
+            return None
+        try:
+            host, port, user, password = Path(self.proxy_file).read_text(encoding="utf-8-sig").strip().split(":", 3)
+            if not (host and port.isdigit() and user and password):
+                raise ValueError
+        except (OSError, ValueError):
+            print("dtek-server: файл проксі не розібрано — браузер ДТЕК іде на сайт напряму", flush=True)
+            return None
+        print("dtek-server: браузер ДТЕК іде на сайт через проксі", flush=True)
+        self._proxy = {"server": f"http://{host}:{port}", "username": user, "password": password}  # Chromium: no SOCKS auth
+        return self._proxy
+
     def _launch(self):
         errors = []
+        proxy = self._read_proxy()
         if self.browser_choice in ("auto", "edge"):
             try:
-                return self._pw.chromium.launch(channel="msedge", headless=True), "edge"
+                return self._pw.chromium.launch(channel="msedge", headless=True, proxy=proxy), "edge"
             except Exception as e:  # Edge missing (e.g. on Linux) or broken
                 errors.append(f"edge: {e}")
         if self.browser_choice in ("auto", "chromium"):
             try:
-                return self._pw.chromium.launch(headless=True), "chromium"
+                return self._pw.chromium.launch(headless=True, proxy=proxy), "chromium"
             except Exception as e:
                 errors.append(f"chromium: {e}")
         raise SiteDown("Не вдалося запустити браузер. " + " | ".join(e.splitlines()[0] for e in errors))
@@ -250,6 +290,14 @@ class Site:
         self._browser = self._page = self._site = self.loaded_at = None
         self._answers.clear()
 
+    def _refused(self, reason):
+        """Start the next pause; returns the error to raise."""
+        minutes = PAUSES_MIN[min(self._refusals, len(PAUSES_MIN) - 1)]
+        self._pause_until = time.monotonic() + minutes * 60
+        self._refusals += 1
+        print(f"dtek-server: сайт ДТЕК відмовив ({reason}) — пауза {minutes} хв", flush=True)
+        return self._pause_error()
+
     def _load(self):
         if not self._browser or not self._browser.is_connected():
             self._reset()
@@ -263,14 +311,19 @@ class Site:
             ctx = self._browser.new_context(user_agent=USER_AGENT, locale="uk-UA", timezone_id="Europe/Kyiv")
             self._page = ctx.new_page()
             self._page.route("**/*", _block_extras)
-        self._page.goto(self.url, wait_until="load", timeout=120_000)
+        try:
+            self._page.goto(self.url, wait_until="load", timeout=120_000)
+        except Exception as e:  # a dead proxy or one that refuses us (407: wrong or expired password): a refusal
+            if self._proxy and re.search(r"net::ERR_(?:PROXY_\w+|TUNNEL_CONNECTION_FAILED|NO_SUPPORTED_PROXIES|HTTP_RESPONSE_CODE_FAILURE)", str(e)):
+                raise self._refused("проксі не відповідає або не пускає") from None
+            raise
         try:
             self._page.wait_for_function(_READY_JS, timeout=60_000)
         except Exception:
             pass
         site = self._page.evaluate(_READ_SITE_JS)
         if not site:
-            raise SiteDown("На сторінці немає DisconSchedule: ймовірно, антибот віддав заглушку. Спробуйте пізніше.")
+            raise self._refused("на сторінці немає DisconSchedule: ймовірно, заглушка антибота")
         self._site, self.loaded_at = site, time.time()
         self._answers.clear()  # the page's updateFact changed — old answers may be stale
 
@@ -282,11 +335,15 @@ class Site:
     def _ensure_page(self, budget=None):
         if self._site and time.time() - self.loaded_at < self.page_ttl:
             return
+        if self._paused():  # queued before the refusal
+            raise self._pause_error()
         self._spend(budget)
         try:
             self._load()
         except Exception:
             self._reset()  # one clean retry: new browser and context
+            if self._paused():  # the site refused: a retry would only make it worse
+                raise
             try:
                 self._load()
             except SiteError:
@@ -304,6 +361,9 @@ class Site:
         self._spend(budget)
         answer = self._page.evaluate(_GET_HOME_NUM_JS, {"city": city, "street": street})
         self._answers[key] = (time.time(), answer)
+        if self._refusals:  # here, not after a page load: the page may open while getHomeNum is still refused
+            self._refusals = 0
+            print("dtek-server: сайт ДТЕК знову відповідає", flush=True)
         return answer
 
     def _lookup(self, address_text, budget=None):
@@ -326,6 +386,7 @@ class Site:
         except Exception as e:
             self._reset()
             text = str(e).splitlines()[0] if str(e) else type(e).__name__
-            blocked = re.search(r"getHomeNum: (?:HTTP (?:403|429)|timeout)", text)
-            raise (SiteDown if blocked else SiteError)(f"Сайт не відповів: {text}") from e
+            if refused := re.search(r"getHomeNum: HTTP (?:200|403|429)\b", text):  # 200: not JSON, an anti-bot page
+                raise self._refused(refused.group()) from e
+            raise (SiteDown if "getHomeNum: timeout" in text else SiteError)(f"Сайт не відповів: {text}") from e
         return build_result(site, today, city, street, answer, city_answer, house_q)

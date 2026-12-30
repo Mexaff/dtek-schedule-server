@@ -4,7 +4,8 @@ Every option can also come from an environment variable (handy in Docker): DTEK_
 DTEK_BROWSER, DTEK_URL, DTEK_PAGE_TTL, DTEK_DB, DTEK_POLL_INTERVAL, DTEK_MAX_SUBSCRIPTIONS; secrets only from
 the environment: DTEK_FCM_CREDENTIALS (path to the Firebase service-account JSON), DTEK_TELEGRAM_TOKEN_FILE
 (path to a file with the Telegram bot token, for "tg:" subscriptions made by the bot); DTEK_BOT_HOOK
-(host:port of the bot: it is told about every message sent to its chats)."""
+(host:port of the bot: it is told about every message sent to its chats); DTEK_PROXY_FILE (path to a file with
+one line host:port:user:pass: an HTTP proxy for the DTEK browser only)."""
 
 import argparse
 import os
@@ -44,7 +45,8 @@ def main(argv=None):
     store = Store(args.db)
     sender = Router(Fcm(fcm_file) if fcm_file else LogSender(),
                     TelegramSender(tg_file, store, env("DTEK_BOT_HOOK")) if tg_file else LogSender())
-    serve(Site(args.url, args.browser, page_ttl=max(args.page_ttl, 60)), args.host, args.port,
+    serve(Site(args.url, args.browser, page_ttl=max(args.page_ttl, 60), proxy_file=env("DTEK_PROXY_FILE")),
+          args.host, args.port,
           store, sender, max(args.poll_interval, 60), args.max_subscriptions)
 
 

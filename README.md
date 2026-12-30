@@ -39,6 +39,7 @@ $env:PLAYWRIGHT_BROWSERS_PATH="$PWD\browser"; .\.venv\Scripts\python -m playwrig
 | — | `DTEK_FCM_CREDENTIALS` | немає | шлях до JSON сервісного акаунта Firebase; без нього push лише пишуться в лог |
 | — | `DTEK_TELEGRAM_TOKEN_FILE` | немає | шлях до файлу з токеном Telegram-бота (той самий, що в бота); без нього повідомлення для `tg:` лише пишуться в лог |
 | — | `DTEK_BOT_HOOK` | немає | `host:port` бота (на ВМ `127.0.0.1:8081`): після кожного надісланого в Telegram повідомлення — `POST /api/changed {"chat_id", "message_id"}`, щоб бот одразу оновив закріплений статус |
+| — | `DTEK_PROXY_FILE` | немає | шлях до файлу з проксі для сайту ДТЕК, один рядок `host:port:user:pass`; без змінної або файлу — напряму. Лише HTTP-проксі й лише для браузера ДТЕК |
 | — | `DTEK_APK_DIR` | `server\apk\` | каталог з `DTEK.apk` і `version.json` для самооновлення застосунку |
 
 API-ключа немає: ключ, вшитий у застосунок, однаково дістається з APK. Сервер захищають ліміти
